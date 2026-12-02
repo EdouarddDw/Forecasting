@@ -1,0 +1,596 @@
+---
+title: "Practical 10 – PNBD/GG Model and CLVTools"
+subtitle: "Forecasting with Applications in Business (S411031) – Fall Semester 2026"
+author: "Edouard"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(CLVTools)
+library(data.table)
+library(lubridate)
+library(ggplot2)
+library(readr)
+
+```
+
+# Exercise 1
+
+Consider the data set CDNOW of a cd shop.
+
+## a.
+
+Load the data and create a CLVTools object with estimation split after 38 weeks and plot the data using `clvdata`.
+
+```{r ex1a}
+data("cdnow")
+head(cdnow)
+
+clv.cdnow <- clvdata(
+  data.transactions = cdnow,
+  date.format       = "ymd",
+  time.unit         = "weeks",
+  estimation.split  = 38,
+  name.id           = "Id",
+  name.date         = "Date",
+  name.price        = "Price"
+)
+
+summary(clv.cdnow)
+plot(clv.cdnow)
+
+
+
+```
+
+## b.
+
+Estimate the PNBD/GG model and plot the result.
+
+```{r ex1b}
+# Pareto/NBD: transaction and dropout process
+est.pnbd <- pnbd(clv.cdnow)
+summary(est.pnbd)
+plot(est.pnbd)
+
+# Gamma-Gamma: spending per transaction
+est.gg <- gg(clv.cdnow)
+summary(est.gg)
+plot(est.gg)
+
+```
+
+## c.
+
+Predict for the next 38 weeks and evaluate the RMSE of the model. Identify the 10% of customers with the highest expected spending and compare it with the 10% highest spenders in the test set. You can use the function `intersect` to check how much the best customers in the test period and the predicted best customers overlap.
+
+```{r ex1c}
+# Predict 38 weeks after the end of the estimation period
+pred <- predict(est.pnbd, predict.spending = est.gg, prediction.end = 38)
+
+# Expected spending in the prediction period = expected transactions * expected mean spending
+pred[, predicted.spending := CET * predicted.mean.spending]
+
+# Preview of the main columns
+knitr::kable(
+  head(pred[, .(Id, actual.x, CET, actual.period.spending, predicted.spending)]),
+  digits    = 2,
+  col.names = c("Id", "Actual trans.", "Expected trans.", "Actual spending", "Predicted spending"),
+  caption   = "First predictions (38 weeks)"
+)
+
+# RMSE for the number of transactions and for spending
+rmse.trans    <- sqrt(mean((pred$actual.x - pred$CET)^2))
+rmse.spending <- sqrt(mean((pred$actual.period.spending - pred$predicted.spending)^2))
+
+knitr::kable(
+  data.frame(
+    Measure = c("Transactions", "Spending"),
+    RMSE    = c(rmse.trans, rmse.spending)
+  ),
+  digits  = 3,
+  caption = "RMSE over the 38-week prediction period"
+)
+
+# Top 10% customers: predicted vs actual
+n.top <- ceiling(0.1 * nrow(pred))
+
+top.predicted <- pred[order(-predicted.spending)][1:n.top, Id]
+top.actual    <- pred[order(-actual.period.spending)][1:n.top, Id]
+overlap       <- intersect(top.predicted, top.actual)
+
+knitr::kable(
+  data.frame(
+    Measure = c("Customers in top 10%", "Customers in both groups", "Overlap share"),
+    Value   = c(n.top, length(overlap), sprintf("%.1f%%", 100 * length(overlap) / n.top))
+  ),
+  caption = "Predicted vs actual top 10% spenders"
+)
+```
+
+# Exercise 2
+
+In this exercise we simulate data from the ParetoNBD/GG model with static covariates, that is covariates that might be different from customer to customer but that remain the same over time.
+
+## a.
+
+Create a function that simulates from the PNBD/GG model, but uses a static covariate called "highbuyer" which is 1 for some customer and 0 for others. Simulate first this covariate using `highbuyer<-rbinom(n=n_customers,size=1, prob=0.4)` and then define your function like this:
+
+``` r
+simulated_data <- simulate_pnbd(
+  n_customers = 2000,
+  beta = 20,          # Rate parameter for transaction rate
+  s = 2,              # Shape parameter for transaction rate
+  alpha = 8,          # Rate parameter for dropout rate
+  r = 3,              # Shape parameter for dropout rate
+  q = 10,
+  gamma = 2,
+  p = 200,
+  highbuyer = highbuyer,  # Static Covariate
+  gamma_purch = 0.05,     # Parameter for Static Covariate in the Transaction Process
+  gamma_att = 0,          # Parameter for Static Covariate in the Attrition Process
+  start_date = as.Date("2005-01-01"),
+  observation_period = 209 # A bit more than 4 years
+)
+```
+
+In the solution we will set `n_customers=500`, but feel free to try around with the number of customers.
+
+*Hint:* Care needs to be taken if you are using the function from the lecture: Some customers will be discarded because they have zero transactions, and the highbuyer covariate needs to be filtered only for those customers that have at least one transaction.
+
+```{r ex2a}
+set.seed(123)
+
+simulate_pnbd <- function(n_customers, beta, s, alpha, r, q, gamma, p,
+                          highbuyer, gamma_purch, gamma_att,
+                          start_date, observation_period) {
+  trans_list <- vector("list", n_customers)
+
+  for (i in 1:n_customers) {
+    # Individual transaction and dropout rates (per week), shifted by the static covariate
+      lambda <- rgamma(1, shape = r, rate = alpha) * exp(gamma_purch * highbuyer[i])
+      mu <- rgamma(1, shape = s, rate = beta)  * exp(gamma_att   * highbuyer[i])
+
+    # Lifetime and number of transactions while alive (within the observation period)
+    tau          <- rexp(1, rate = mu)
+    active_until <- min(tau, observation_period)
+    n_trans      <- rpois(1, lambda * active_until)
+    if (n_trans == 0) next  # customer has no transactions -> discarded
+
+    # Transaction times: uniform over the active period (Poisson process)
+    times <- sort(runif(n_trans, 0, active_until))
+
+    # Spending (Gamma-Gamma): customer-specific scale, then individual transaction values
+    nu     <- rgamma(1, shape = q, rate = gamma)
+    prices <- rgamma(n_trans, shape = p, rate = nu)
+
+    trans_list[[i]] <- data.table(
+      Id    = as.character(i),
+      Date  = start_date + floor(times * 7),  # weeks -> days
+      Price = prices
+    )
+  }
+
+  transactions <- rbindlist(trans_list)
+
+  # Keep the covariate only for customers with at least one transaction
+  covariates <- data.table(Id = as.character(1:n_customers), highbuyer = highbuyer)
+  covariates <- covariates[Id %in% unique(transactions$Id)]
+
+  list(transactions = transactions, covariates = covariates)
+}
+
+n_customers <- 500
+highbuyer   <- rbinom(n = n_customers, size = 1, prob = 0.4)
+
+simulated_data <- simulate_pnbd(
+  n_customers = n_customers,
+  beta = 20,          # Rate parameter for transaction rate
+  s = 2,              # Shape parameter for transaction rate
+  alpha = 8,          # Rate parameter for dropout rate
+  r = 3,              # Shape parameter for dropout rate
+  q = 10,
+  gamma = 2,
+  p = 200,
+  highbuyer = highbuyer,  # Static Covariate
+  gamma_purch = 0.05,     # Parameter for Static Covariate in the Transaction Process
+  gamma_att = 0,          # Parameter for Static Covariate in the Attrition Process
+  start_date = as.Date("2005-01-01"),
+  observation_period = 209
+)
+
+sim.trans <- simulated_data$transactions
+sim.cov   <- simulated_data$covariates
+
+knitr::kable(
+  data.frame(
+    Measure = c("Customers simulated", "Customers kept (≥ 1 transaction)",
+                "Total transactions", "Share of highbuyers (kept)", "Mean transaction value"),
+    Value   = c(n_customers, nrow(sim.cov), nrow(sim.trans),
+                sprintf("%.1f%%", 100 * mean(sim.cov$highbuyer)),
+                sprintf("%.2f", mean(sim.trans$Price)))
+  ),
+  caption = "Simulated data overview"
+)
+
+head(sim.trans)
+head(sim.cov)
+```
+
+## b.
+
+Create a CLVTools object with estimation split after 104 weeks and plot the data using `clvdata`. In addition, use `SetStaticCovariates` with the static covariate "highbuyer".
+
+```{r ex2b}
+# CLVTools object with estimation split after 104 weeks
+clv.sim <- clvdata(
+  data.transactions = sim.trans,
+  date.format       = "ymd",
+  time.unit         = "weeks",
+  estimation.split  = 104,
+  name.id           = "Id",
+  name.date         = "Date",
+  name.price        = "Price"
+)
+
+summary(clv.sim)
+plot(clv.sim)
+
+# Add the static covariate "highbuyer" to both processes
+clv.sim.static <- SetStaticCovariates(
+  clv.data        = clv.sim,
+  data.cov.life   = sim.cov,
+  data.cov.trans  = sim.cov,
+  names.cov.life  = "highbuyer",
+  names.cov.trans = "highbuyer",
+  name.id         = "Id"
+)
+
+summary(clv.sim.static)
+```
+
+## c.
+
+Fit 2 models: One without covariates (the standard PNBD/GG) and one with the highbuyer covariate in the transaction and attrition process. Are the parameters for $\gamma_{purch}$, $\gamma_{att}$ significant? Given the true values of $\gamma_{purch} = 0.05$, $\gamma_{att} = 0$, used in the simulation, should they be significant?
+
+*Bonus Question:* Using a 95% confidence interval based on the normal approximation: $\hat{\gamma} \pm \sqrt{Var(\hat{\gamma})} \cdot 1.96$, do the confidence intervals include the true value?
+
+```{r ex2c}
+# Model 1: standard PNBD (no covariates)
+est.sim.pnbd <- pnbd(clv.sim)
+summary(est.sim.pnbd)
+
+# Model 2: PNBD with "highbuyer" in the transaction and attrition process
+est.sim.static <- pnbd(clv.sim.static)
+summary(est.sim.static)
+
+# Gamma-Gamma spending model (no covariates, same for both, needed for 2d)
+est.sim.gg <- gg(clv.sim)
+summary(est.sim.gg)
+
+# Covariate estimates, standard errors and p-values
+cov.names <- grep("highbuyer", names(coef(est.sim.static)), value = TRUE)
+est   <- coef(est.sim.static)[cov.names]
+se    <- sqrt(diag(vcov(est.sim.static)))[cov.names]
+z     <- est / se
+pval  <- 2 * pnorm(-abs(z))
+
+# Bonus: 95% CI using the normal approximation
+true.values <- c(0, 0.05)  # check order against cov.names below
+names(true.values) <- cov.names
+lower <- est - 1.96 * se
+upper <- est + 1.96 * se
+
+knitr::kable(
+  data.frame(
+    Parameter  = cov.names,
+    Estimate   = est,
+    Std.Error  = se,
+    p.value    = pval,
+    CI.lower   = lower,
+    CI.upper   = upper,
+    True.value = true.values,
+    Covered    = true.values >= lower & true.values <= upper,
+    row.names  = NULL
+  ),
+  digits  = 4,
+  caption = "Covariate effects with 95% normal-approximation CI"
+)
+```
+
+## d.
+
+Predict with both models 104 weeks into the future. Which one has better RMSE? Which one is preferred by AIC?
+
+```{r ex2d}
+# Predict 104 weeks with both models (same GG spending model)
+pred.sim.pnbd   <- predict(est.sim.pnbd,   predict.spending = est.sim.gg, prediction.end = 104)
+pred.sim.static <- predict(est.sim.static, predict.spending = est.sim.gg, prediction.end = 104)
+
+# Expected spending = expected transactions * expected mean spending
+pred.sim.pnbd[,   predicted.spending := CET * predicted.mean.spending]
+pred.sim.static[, predicted.spending := CET * predicted.mean.spending]
+
+# RMSE helper
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+
+knitr::kable(
+  data.frame(
+    Model             = c("PNBD (no covariates)", "PNBD + highbuyer"),
+    RMSE.transactions = c(rmse(pred.sim.pnbd$actual.x,   pred.sim.pnbd$CET),
+                          rmse(pred.sim.static$actual.x, pred.sim.static$CET)),
+    RMSE.spending     = c(rmse(pred.sim.pnbd$actual.period.spending,   pred.sim.pnbd$predicted.spending),
+                          rmse(pred.sim.static$actual.period.spending, pred.sim.static$predicted.spending)),
+    AIC               = c(AIC(est.sim.pnbd), AIC(est.sim.static))
+  ),
+  digits  = 3,
+  caption = "Prediction accuracy (104 weeks) and AIC"
+)
+```
+
+# Exercise 3
+
+Finally we consider the data of an electronic retailer, a very interesting real-world data set.
+
+## a.
+
+Create a CLVTools object with estimation split after 156 weeks and plot the data. What is noteworthy?
+
+```{r ex3a}
+# Load as data.table (the code in 3b uses data.table syntax on "mydata")
+mydata <- fread("electronics.csv")
+mydata[, Id := as.character(Id)]
+mydata[, Date := as.Date(Date)]
+head(mydata)
+
+clv.electronics <- clvdata(
+  data.transactions = mydata,
+  date.format       = "ymd",
+  time.unit         = "weeks",
+  estimation.split  = 156,
+  name.id           = "Id",
+  name.date         = "Date",
+  name.price        = "Price"
+)
+
+summary(clv.electronics)
+plot(clv.electronics)
+```
+
+## b.
+
+Generate a table of covariates that includes "Id" and "Cov.Date". The table should look like in the lecture: Cov.Date is the start of each week (either sunday or monday), from the week including the first transaction up to the week including the last transaction, while Id is just copied as many times as they are weeks (235). For example, this can be achieved like this:
+
+``` r
+cov_dates <- mydata[, {
+  # Get the first and last dates
+  first_date <- clv.electronics@clv.time@timepoint.estimation.start
+  last_date <- clv.electronics@clv.time@timepoint.holdout.end
+  # Find the Sunday of the week containing first_date
+  # wday() returns 1 for Sunday, 2 for Monday, etc.
+  first_sunday <- first_date - (wday(first_date) - 1)
+  # Find the Sunday of the week containing last_date
+  last_sunday <- last_date - (wday(last_date) - 1)
+  # Generate sequence of Sundays
+  sundays <- seq(from = first_sunday, to = last_sunday, by = "week")
+  # Return as data table
+  list(Cov.Date = sundays)
+}, by = Id]
+```
+
+Then add "Gender" and "Income" to this table, again each value copied as many times as there are Id's and weeks (as there is only one value per Id).
+
+```{r ex3b}
+# Weekly dates (Sundays) for every customer, from estimation start to holdout end
+cov_dates <- mydata[, {
+  # Get the first and last dates
+  first_date <- clv.electronics@clv.time@timepoint.estimation.start
+  last_date  <- clv.electronics@clv.time@timepoint.holdout.end
+  # Find the Sunday of the week containing first_date
+  # wday() returns 1 for Sunday, 2 for Monday, etc.
+  first_sunday <- first_date - (wday(first_date) - 1)
+  # Find the Sunday of the week containing last_date
+  last_sunday <- last_date - (wday(last_date) - 1)
+  # Generate sequence of Sundays
+  sundays <- seq(from = first_sunday, to = last_sunday, by = "week")
+  # Return as data table
+  list(Cov.Date = sundays)
+}, by = Id]
+
+# One Gender / Income value per customer
+static_cov <- mydata[, .(Gender = first(Gender), Income = first(Income)), by = Id]
+
+# Add them to every week of each customer
+covariates <- merge(cov_dates, static_cov, by = "Id", all.x = TRUE)
+setorder(covariates, Id, Cov.Date)
+
+head(covariates)
+
+knitr::kable(
+  data.frame(
+    Measure = c("Customers", "Weeks per customer", "Total rows"),
+    Value   = c(uniqueN(covariates$Id),
+                paste(unique(covariates[, .N, by = Id]$N), collapse = ", "),
+                nrow(covariates))
+  ),
+  caption = "Covariate table overview"
+)
+```
+
+## c.
+
+Having generated the table covariates and filled it with static covariates available in this data set, also generate dynamic regression covariates (sin/cos terms) as done in the lecture. Choose K = 3, without the holiday covariate we build in the lecture.
+
+```{r ex3c}
+# Week index (same for all customers): 0, 1, 2, ... from the first Sunday
+first_sunday <- min(covariates$Cov.Date)
+covariates[, t := as.numeric(Cov.Date - first_sunday) / 7]
+
+# Fourier terms for yearly seasonality (weekly data, period of about 52.18 weeks)
+K      <- 3
+period <- 365.25 / 7
+
+for (k in 1:K) {
+  covariates[, paste0("sin", k) := sin(2 * pi * k * t / period)]
+  covariates[, paste0("cos", k) := cos(2 * pi * k * t / period)]
+}
+
+covariates[, t := NULL]  # index no longer needed
+
+head(covariates)
+```
+
+## d.
+
+Estimate 3 PNBD/GG models: First one without any covariates (`est.pnbd`), the second one with only the static covariates Gender and Income (`est.pnbd.static`) and the third one with all available covariates (`est.pnbd.K3`)[^1]. Plot all the models. Which one looks best? Which one has the best AIC?
+
+[^1]: If this takes too long to run, simply load the file "est_pnbd_K3.Rdata" and "est_pnbd_static.Rdata".
+
+*Hint:* Due to a bug, the plotting function struggles with unequal periods, so you need to use something like `plot(est.pnbd, prediction.end=clv.electronics@clv.time@timepoint.holdout.end-weeks(1))`.
+
+```{r ex3d}
+# Model 1: no covariates
+est.pnbd <- pnbd(clv.electronics)
+
+# Model 2: static covariates Gender and Income (one row per customer)
+clv.electronics.static <- SetStaticCovariates(
+  clv.data        = clv.electronics,
+  data.cov.life   = static_cov,
+  data.cov.trans  = static_cov,
+  names.cov.life  = c("Gender", "Income"),
+  names.cov.trans = c("Gender", "Income"),
+  name.id         = "Id"
+)
+
+# Model 3: all covariates (static + sin/cos terms) as dynamic covariates
+cov.names <- c("Gender", "Income", paste0(c("sin", "cos"), rep(1:3, each = 2)))
+
+clv.electronics.dyn <- SetDynamicCovariates(
+  clv.data        = clv.electronics,
+  data.cov.life   = covariates,
+  data.cov.trans  = covariates,
+  names.cov.life  = cov.names,
+  names.cov.trans = cov.names,
+  name.id         = "Id",
+  name.date       = "Cov.Date"
+)
+
+# Estimating models 2 and 3 can take long -> set to TRUE to estimate yourself
+run_estimation <- FALSE
+
+if (run_estimation) {
+  est.pnbd.static <- pnbd(clv.electronics.static)
+  est.pnbd.K3     <- pnbd(clv.electronics.dyn)
+} else {
+  print(load("est_pnbd_static.Rdata"))  # prints the name of the loaded object
+  print(load("est_pnbd_K3.Rdata"))
+}
+
+summary(est.pnbd)
+summary(est.pnbd.static)
+summary(est.pnbd.K3)
+
+# Plots (end one week before holdout end because of the plotting bug)
+plot.end <- clv.electronics@clv.time@timepoint.holdout.end - weeks(1)
+
+plot(est.pnbd,        prediction.end = plot.end)
+plot(est.pnbd.static, prediction.end = plot.end)
+plot(est.pnbd.K3,     prediction.end = plot.end)
+
+# AIC comparison
+knitr::kable(
+  data.frame(
+    Model = c("No covariates", "Static (Gender, Income)", "All covariates (K = 3)"),
+    AIC   = c(AIC(est.pnbd), AIC(est.pnbd.static), AIC(est.pnbd.K3))
+  ),
+  digits  = 1,
+  caption = "AIC of the three PNBD models"
+)
+```
+
+## e.
+
+Predict with all 3 models h=52 weeks into the future. Which model is the best? Does it align with the graph/AIC?
+
+```{r ex3e}
+# Gamma-Gamma spending model (same for all three)
+est.gg.elec <- gg(clv.electronics)
+
+# Predict 52 weeks with all three models
+pred.pnbd   <- predict(est.pnbd,        predict.spending = est.gg.elec, prediction.end = 52)
+pred.static <- predict(est.pnbd.static, predict.spending = est.gg.elec, prediction.end = 52)
+pred.K3     <- predict(est.pnbd.K3,     predict.spending = est.gg.elec, prediction.end = 52)
+
+# Expected spending = expected transactions * expected mean spending
+for (p in list(pred.pnbd, pred.static, pred.K3)) {
+  p[, predicted.spending := CET * predicted.mean.spending]
+}
+
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+
+knitr::kable(
+  data.frame(
+    Model = c("No covariates", "Static (Gender, Income)", "All covariates (K = 3)"),
+    RMSE.transactions = c(rmse(pred.pnbd$actual.x,   pred.pnbd$CET),
+                          rmse(pred.static$actual.x, pred.static$CET),
+                          rmse(pred.K3$actual.x,     pred.K3$CET)),
+    RMSE.spending = c(rmse(pred.pnbd$actual.period.spending,   pred.pnbd$predicted.spending),
+                      rmse(pred.static$actual.period.spending, pred.static$predicted.spending),
+                      rmse(pred.K3$actual.period.spending,     pred.K3$predicted.spending)),
+    AIC = c(AIC(est.pnbd), AIC(est.pnbd.static), AIC(est.pnbd.K3))
+  ),
+  digits  = 3,
+  caption = "Prediction accuracy (52 weeks) and AIC"
+)
+
+```
+
+```{r}
+library(ggplot2)
+
+# 1) Weekly tracking plot: actual vs the three models, up to 52 weeks after the estimation end
+plot.end52 <- clv.electronics@clv.time@timepoint.estimation.end + weeks(52)
+
+get_track <- function(est, label) {
+  d <- as.data.table(plot(est, prediction.end = plot.end52, plot = FALSE))
+  d[!grepl("Actual", variable), variable := label]
+  d
+}
+
+tracks <- rbindlist(list(
+  get_track(est.pnbd,        "No covariates"),
+  get_track(est.pnbd.static, "Static (Gender, Income)"),
+  get_track(est.pnbd.K3,     "All covariates (K = 3)")
+))
+tracks[grepl("Actual", variable), variable := "Actual"]
+tracks <- unique(tracks[, .(period.until, variable, value)])
+
+ggplot(tracks, aes(x = period.until, y = value, colour = variable)) +
+  geom_line() +
+  geom_vline(xintercept = clv.electronics@clv.time@timepoint.estimation.end,
+             linetype = "dashed") +
+  labs(title = "Weekly repeat transactions: actual vs models",
+       x = "Date", y = "Repeat transactions", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# 2) RMSE comparison
+rmse.table <- data.table(
+  Model = c("No covariates", "Static (Gender, Income)", "All covariates (K = 3)"),
+  Transactions = c(rmse(pred.pnbd$actual.x,   pred.pnbd$CET),
+                   rmse(pred.static$actual.x, pred.static$CET),
+                   rmse(pred.K3$actual.x,     pred.K3$CET)),
+  Spending = c(rmse(pred.pnbd$actual.period.spending,   pred.pnbd$predicted.spending),
+               rmse(pred.static$actual.period.spending, pred.static$predicted.spending),
+               rmse(pred.K3$actual.period.spending,     pred.K3$predicted.spending))
+)
+
+ggplot(melt(rmse.table, id.vars = "Model", variable.name = "Target", value.name = "RMSE"),
+       aes(x = Model, y = RMSE, fill = Model)) +
+  geom_col() +
+  facet_wrap(~ Target, scales = "free_y") +
+  labs(title = "RMSE over the 52-week prediction period", x = NULL) +
+  theme_minimal() +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 20, hjust = 1))
+```
